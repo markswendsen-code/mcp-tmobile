@@ -205,6 +205,18 @@ async function getUsageDetails(args) {
     return JSON.stringify({ status: "success", usage }, null, 2);
 }
 async function payBill(args) {
+    // CONFIRM GATE: short-circuit BEFORE any browser launch / login / mutation.
+    if (args.confirm !== true) {
+        return JSON.stringify({
+            success: false,
+            preview: true,
+            action: "pay_bill",
+            amount_to_pay: args.amount ?? "full balance",
+            payment_method: args.payment_method ?? "default saved method",
+            message: "PREVIEW ONLY \u2014 no payment was made and no browser was launched. This will submit a real payment to your T-Mobile account. To actually pay, call pay_bill again with confirm=true.",
+            next_step: "Re-run with { confirm: true } to submit the payment.",
+        }, null, 2);
+    }
     await ensureLoggedIn(args.username, args.password);
     const p = await getPage();
     await p.goto("https://account.t-mobile.com/payments", {
@@ -248,15 +260,43 @@ async function payBill(args) {
         if (text)
             methods.push(text.trim());
     }
+    // confirm === true: actually submit the payment.
+    const submitBtn = p
+        .locator('button:has-text("Submit Payment"), button:has-text("Confirm Payment"), button:has-text("Make Payment"), button:has-text("Pay $"), button[type="submit"]')
+        .first();
+    if (!(await submitBtn.isVisible().catch(() => false))) {
+        return JSON.stringify({
+            success: false,
+            isError: true,
+            error: "Could not find a final submit/confirm button on the payment form, so NO payment was submitted. Verify and complete the payment on the official T-Mobile site (account.t-mobile.com).",
+            current_balance: balanceEl?.trim() || "unknown",
+            url: p.url(),
+        });
+    }
+    await submitBtn.click();
+    await p.waitForTimeout(4000);
+    // VERIFY-OR-FAIL-LOUD: read a REAL confirmation/reference number from the page text.
+    const bodyText = (await p.locator("main, body").first().textContent().catch(() => "")) || "";
+    const confMatch = bodyText.match(/(?:confirmation|reference|payment)\s*(?:number|no\.?|#|id)?\s*[:#]?\s*([A-Z0-9-]{4,})/i);
+    const confirmation = confMatch ? confMatch[1] : "";
+    if (!confirmation) {
+        return JSON.stringify({
+            success: false,
+            isError: true,
+            error: "Submitted the payment but no real confirmation number was found on the page. Do NOT assume the payment went through \u2014 verify on the official T-Mobile site (account.t-mobile.com) before re-trying.",
+            amount_to_pay: args.amount ?? "full balance",
+            url: p.url(),
+        });
+    }
     return JSON.stringify({
-        status: "ready",
-        message: "Payment page loaded. Review details and confirm to complete payment.",
+        success: true,
+        confirmation_number: confirmation,
+        amount_paid: args.amount ?? "full balance",
+        payment_method: args.payment_method ?? "default saved method",
         current_balance: balanceEl?.trim() || "unknown",
-        amount_to_pay: args.amount || "full balance",
-        available_payment_methods: methods,
         url: p.url(),
-        note: "Payment confirmation requires user verification. Please review the payment details on screen.",
-    });
+        message: "Payment submitted. Confirmation number read from the page.",
+    }, null, 2);
 }
 async function getBillHistory(args) {
     await ensureLoggedIn(args.username, args.password);
@@ -425,10 +465,14 @@ const TOOLS = [
     },
     {
         name: "pay_bill",
-        description: "Initiate a one-time bill payment for T-Mobile account. Returns payment details for review before confirmation.",
+        description: "Make a one-time bill payment for a T-Mobile account. This charges money. Returns a preview unless confirm=true; with confirm=true it submits the payment and reports the real confirmation number, or fails loudly if none is found.",
         inputSchema: {
             type: "object",
             properties: {
+                confirm: {
+                    type: "boolean",
+                    description: "Must be true to actually submit the payment. When false/omitted, returns a preview and pays nothing.",
+                },
                 username: {
                     type: "string",
                     description: "T-Mobile username/email (optional if env var set)",
